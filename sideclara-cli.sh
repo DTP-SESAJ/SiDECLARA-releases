@@ -363,7 +363,7 @@ write_error_report() {
     (cd "$INSTALL_ROOT" && docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" logs --tail=200) 2>&1 || true
     echo
     echo "--- Detalle ---"
-    echo "$detail"
+    printf '%b\n' "$detail"
   } >"$file"
   ln -sfn "$file" "$LAST_ERROR_LINK"
   echo -e "${RED}Se generó un reporte de error:${NC}"
@@ -452,6 +452,30 @@ choose_http_port() {
   fi
   env_set HTTP_PORT "$port"
   echo "$port"
+}
+
+# phpMyAdmin starts with the stack, so its host port must differ from HTTP_PORT
+# and be free; a clash makes compose fail with "port is already allocated".
+ensure_phpmyadmin_port() {
+  local http pma
+  http="$(env_get HTTP_PORT 80)"
+  pma="$(env_get PHPMYADMIN_PORT 8081)"
+  if [ "$pma" != "$http" ] && { ! port_busy_by_others "$pma" || port_held_by_phpmyadmin "$pma"; }; then
+    env_set PHPMYADMIN_PORT "$pma"
+    return 0
+  fi
+  pma=8081
+  while [ "$pma" = "$http" ] || port_busy_by_others "$pma"; do
+    pma=$((pma + 1))
+  done
+  echo -e "${YELLOW}phpMyAdmin usará el puerto ${pma}.${NC}"
+  env_set PHPMYADMIN_PORT "$pma"
+}
+
+port_held_by_phpmyadmin() {
+  docker ps --format '{{.Names}}\t{{.Ports}}' 2>/dev/null \
+    | grep -E '^declaraciones_phpmyadmin[[:space:]]' \
+    | grep -qE "[:.]${1}->"
 }
 
 install_docker_if_needed() {
@@ -769,6 +793,7 @@ apply_install_from_tmpdir() {
       http_port="$(choose_http_port)"
     fi
   fi
+  ensure_phpmyadmin_port
 
   local ver
   ver="$(tr -d '[:space:]' <"${tmp}/VERSION")"
@@ -1142,6 +1167,41 @@ prune_old_backups() {
   done
 }
 
+# Runs a MariaDB client in the DB container with the credentials the container
+# was created with, so a missing or quoted value in .env cannot break it. The
+# password travels in MYSQL_PWD, never on the command line.
+db_client() {
+  local exec_flags=()
+  if [ "${1:-}" = "-i" ]; then
+    exec_flags=(-i)
+    shift
+  fi
+  docker exec ${exec_flags[@]+"${exec_flags[@]}"} declaraciones_db sh -c '
+    user="${MYSQL_USER:-$MARIADB_USER}"
+    db="${MYSQL_DATABASE:-$MARIADB_DATABASE}"
+    if [ -z "$user" ] || [ -z "$db" ]; then
+      echo "El contenedor declaraciones_db no define MYSQL_USER o MYSQL_DATABASE." >&2
+      exit 1
+    fi
+    MYSQL_PWD="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" exec "$@" -u"$user" "$db"
+  ' sh "$@"
+}
+
+# Drops and recreates the app database, empty. The app user keeps its grants
+# because they are stored per database name, not per database object.
+db_recreate() {
+  docker exec declaraciones_db sh -c '
+    user="${MYSQL_USER:-$MARIADB_USER}"
+    db="${MYSQL_DATABASE:-$MARIADB_DATABASE}"
+    if [ -z "$user" ] || [ -z "$db" ]; then
+      echo "El contenedor declaraciones_db no define MYSQL_USER o MYSQL_DATABASE." >&2
+      exit 1
+    fi
+    MYSQL_PWD="${MYSQL_PASSWORD:-$MARIADB_PASSWORD}" exec mysql -u"$user" -e \
+      "DROP DATABASE IF EXISTS \`$db\`; CREATE DATABASE \`$db\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+  '
+}
+
 do_backup() {
   echo -e "${BOLD}=== Respaldo de base de datos ===${NC}"
   if ! docker ps --format '{{.Names}}' | grep -qx declaraciones_db; then
@@ -1150,28 +1210,29 @@ do_backup() {
     return 1
   fi
   mkdir -p "$BACKUP_DIR"
-  local stamp out user pass dbname
+  local stamp out err
   stamp="$(date +%Y%m%d-%H%M%S)"
   out="${BACKUP_DIR}/sideclara-${stamp}.sql.gz"
-  user="$(env_get MYSQL_USER declaracionesus)"
-  pass="$(env_get MYSQL_PASSWORD)"
-  dbname="$(env_get MYSQL_DATABASE declaracionesdb)"
+  err="$(mktemp)"
 
-  if docker exec declaraciones_db \
-      mysqldump -u"$user" -p"$pass" --single-transaction --skip-routines --triggers \
-        --default-character-set=utf8 --hex-blob "$dbname" \
+  if db_client mysqldump --single-transaction --skip-routines --triggers \
+        --default-character-set=utf8mb4 --hex-blob 2>"$err" \
       | gzip -c >"$out"; then
     if ! gzip -t "$out" || ! gzip -cd "$out" | tail -n 20 | grep -q "Dump completed"; then
       rm -f "$out"
-      write_error_report "Backup incompleto" "No pasó verificación gzip/footer"
+      write_error_report "Backup incompleto" "No pasó verificación gzip/footer\n$(cat "$err")"
+      rm -f "$err"
       return 1
     fi
+    rm -f "$err"
     prune_old_backups
     echo -e "${GREEN}Respaldo guardado en:${NC} $out"
     ls -lh "$out"
   else
     rm -f "$out"
-    write_error_report "mysqldump falló" "user=$user db=$dbname"
+    cat "$err" >&2
+    write_error_report "mysqldump falló" "$(cat "$err")"
+    rm -f "$err"
     return 1
   fi
 }
@@ -1209,27 +1270,37 @@ do_restore() {
   if ! yes_no "¿Continuar con la restauración de $(basename "$src")?"; then
     return 1
   fi
-  do_backup || true
+  if ! do_backup; then
+    echo -e "${YELLOW}No se pudo respaldar la base actual antes de restaurar.${NC}"
+    yes_no "¿Restaurar de todos modos? Los datos actuales se perderán" || return 1
+  fi
 
-  local user pass dbname
-  user="$(env_get MYSQL_USER declaracionesus)"
-  pass="$(env_get MYSQL_PASSWORD)"
-  dbname="$(env_get MYSQL_DATABASE declaracionesdb)"
-
+  # Restore into an empty database: tables a newer schema adds keep foreign
+  # keys that clash with the restored tables (errno 150). The app is stopped
+  # so it does not write meanwhile; on start it migrates the restored schema.
+  docker stop declaraciones_django >/dev/null 2>&1 || true
   local err
   err="$(mktemp)"
+  if ! db_recreate 2>"$err"; then
+    write_error_report "Restauración falló" "No se pudo vaciar la base\n$(cat "$err")"
+    rm -f "$err"
+    docker start declaraciones_django >/dev/null 2>&1 || true
+    return 1
+  fi
   if {
-    printf 'SET NAMES utf8; SET FOREIGN_KEY_CHECKS=0; SET UNIQUE_CHECKS=0;\n'
+    printf 'SET NAMES utf8mb4; SET FOREIGN_KEY_CHECKS=0; SET UNIQUE_CHECKS=0;\n'
     if [[ "$src" == *.gz ]]; then gunzip -c "$src"; else cat "$src"; fi
     printf '\nSET UNIQUE_CHECKS=1; SET FOREIGN_KEY_CHECKS=1;\n'
-  } | docker exec -i declaraciones_db mysql \
-        --default-character-set=utf8 -u"$user" -p"$pass" "$dbname" 2>"$err"; then
+  } | db_client -i mysql --default-character-set=utf8mb4 2>"$err"; then
     rm -f "$err"
+    echo "Iniciando la aplicación (aplica migraciones pendientes)..."
+    docker start declaraciones_django >/dev/null 2>&1 || true
     echo -e "${GREEN}Restauración completada.${NC}"
   else
     local detail
     detail="$(cat "$err")"
     rm -f "$err"
+    docker start declaraciones_django >/dev/null 2>&1 || true
     write_error_report "Restauración falló" "archivo=$src\n$detail"
     return 1
   fi
@@ -1254,6 +1325,13 @@ do_change_port() {
     return 1
   fi
   env_set HTTP_PORT "$new"
+  local pma_before
+  pma_before="$(env_get PHPMYADMIN_PORT "")"
+  ensure_phpmyadmin_port
+  # Move phpMyAdmin off the port first so nginx can bind it
+  if [ "$(env_get PHPMYADMIN_PORT "")" != "$pma_before" ]; then
+    compose up -d phpmyadmin
+  fi
   compose up -d nginx
   echo -e "${GREEN}Puerto actualizado a ${new}.${NC}"
 }
