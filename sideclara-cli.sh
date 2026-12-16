@@ -1200,14 +1200,25 @@ do_update() {
     return 1
   fi
   ensure_host_tools
-  local tag
-  tag="$(latest_release_tag)"
-  tag="$(ask "Tag a instalar" "${tag:-}")"
+  # An explicit tag (sideclara update v3.4.0) is installed without asking.
+  local tag="${1:-}"
   if [ -z "$tag" ]; then
-    echo "Cancelado."
+    tag="$(latest_release_tag)"
+    if [ "${SIDECLARA_NONINTERACTIVE:-0}" != "1" ]; then
+      tag="$(ask "Tag a instalar" "${tag:-}")"
+    fi
+  fi
+  if [ -z "$tag" ]; then
+    if [ "${SIDECLARA_NONINTERACTIVE:-0}" = "1" ]; then
+      echo "Cancelado: no se pudo determinar el tag a instalar."
+    else
+      echo "Cancelado."
+    fi
     return 1
   fi
-  if ! yes_no "Se creará un respaldo de la BD antes de actualizar. ¿Continuar?"; then
+  [[ "$tag" == v* ]] || tag="v${tag}"
+  if [ "${SIDECLARA_NONINTERACTIVE:-0}" != "1" ] \
+    && ! yes_no "Se creará un respaldo de la BD antes de actualizar. ¿Continuar?"; then
     return 1
   fi
   do_backup || {
