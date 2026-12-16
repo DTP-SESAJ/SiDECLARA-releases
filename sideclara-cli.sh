@@ -15,6 +15,7 @@ API_RELEASES="https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/releas
 INSTALL_ROOT="${SIDECLARA_HOME:-/opt/sideclara}"
 CLI_PATH="${SIDECLARA_CLI_PATH:-/usr/local/bin/sideclara}"
 COMPOSE_FILE="${INSTALL_ROOT}/docker-compose.yml"
+LEGACY_DOCKER_COMPOSE_FILE="${INSTALL_ROOT}/docker-compose.legacy-docker.yml"
 ENV_FILE="${INSTALL_ROOT}/.env"
 VERSION_FILE="${INSTALL_ROOT}/VERSION"
 LOG_DIR="${INSTALL_ROOT}/logs"
@@ -25,6 +26,7 @@ UPDATE_CHECK_SERVICE="/etc/systemd/system/sideclara-update-check.service"
 UPDATE_CHECK_TIMER="/etc/systemd/system/sideclara-update-check.timer"
 BACKUP_SERVICE="/etc/systemd/system/sideclara-backup.service"
 BACKUP_TIMER="/etc/systemd/system/sideclara-backup.timer"
+DOCKER_DAEMON_JSON="${SIDECLARA_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -131,8 +133,22 @@ yes_no() {
   esac
 }
 
+# Docker engines older than 20.10.10 make clone3 fail with EPERM, so the app
+# image cannot create threads and PDF generation aborts. See
+# docker-compose.legacy-docker.yml.
+docker_needs_legacy_seccomp() {
+  local version
+  version="$(docker version --format '{{.Server.Version}}' 2>/dev/null || true)"
+  [ -n "$version" ] || return 1
+  [ "$(printf '%s\n%s\n' "$version" 20.10.10 | sort -V | head -n1)" != "20.10.10" ]
+}
+
 compose() {
-  (cd "$INSTALL_ROOT" && docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" "$@")
+  local files=(-f "$COMPOSE_FILE")
+  if [ -f "$LEGACY_DOCKER_COMPOSE_FILE" ] && docker_needs_legacy_seccomp; then
+    files+=(-f "$LEGACY_DOCKER_COMPOSE_FILE")
+  fi
+  (cd "$INSTALL_ROOT" && docker compose "${files[@]}" --env-file "$ENV_FILE" "$@")
 }
 
 # Nombres fijos en deploy/docker-compose.yml. Una instalación anterior en otra
@@ -357,10 +373,10 @@ write_error_report() {
     redact_env_for_log
     echo
     echo "--- Contenedores ---"
-    (cd "$INSTALL_ROOT" && docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" ps -a) 2>&1 || true
+    compose ps -a 2>&1 || true
     echo
     echo "--- Últimos logs (200 líneas) ---"
-    (cd "$INSTALL_ROOT" && docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" logs --tail=200) 2>&1 || true
+    compose logs --tail=200 2>&1 || true
     echo
     echo "--- Detalle ---"
     printf '%b\n' "$detail"
@@ -478,9 +494,102 @@ port_held_by_phpmyadmin() {
     | grep -qE "[:.]${1}->"
 }
 
+# Docker's default json-file driver never rotates logs, so any container on
+# the host can fill the disk. Add a host-wide default (10 MB x 3) to
+# daemon.json, keeping every other key and any log settings the admin chose.
+# Only containers created after the daemon restarts pick up these defaults.
+configure_docker_log_rotation() {
+  local result
+  result="$(python3 - "$DOCKER_DAEMON_JSON" <<'PY'
+import json, os, shutil, sys
+
+path = sys.argv[1]
+cfg = {}
+if os.path.exists(path):
+    try:
+        with open(path) as f:
+            text = f.read()
+        cfg = json.loads(text) if text.strip() else {}
+    except (OSError, ValueError):
+        print("invalid")
+        sys.exit(0)
+    if not isinstance(cfg, dict):
+        print("invalid")
+        sys.exit(0)
+
+opts = cfg.get("log-opts")
+if opts is not None and not isinstance(opts, dict):
+    print("invalid")
+    sys.exit(0)
+opts = opts or {}
+# Another driver (e.g. "local", journald) or an explicit size limit means the
+# admin already decided how logs are kept.
+if cfg.get("log-driver", "json-file") != "json-file" or "max-size" in opts:
+    print("unchanged")
+    sys.exit(0)
+
+opts["max-size"] = "10m"
+opts.setdefault("max-file", "3")
+cfg["log-opts"] = opts
+
+os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+backup = path + ".bak-sideclara"
+if os.path.exists(path):
+    shutil.copy2(path, backup)
+elif os.path.exists(backup):
+    os.remove(backup)  # stale; a restore must remove the file, not revive it
+tmp = path + ".tmp-sideclara"
+with open(tmp, "w") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+os.replace(tmp, path)
+print("changed")
+PY
+)" || result="error"
+
+  case "$result" in
+    unchanged)
+      echo -e "${GREEN}Docker ya tiene configurada la retención de logs; no se modifica.${NC}"
+      return 0
+      ;;
+    changed) ;;
+    invalid)
+      echo -e "${YELLOW}Advertencia: ${DOCKER_DAEMON_JSON} no es JSON válido; no se configuró el límite global de logs.${NC}"
+      return 0
+      ;;
+    *)
+      echo -e "${YELLOW}Advertencia: no se pudo configurar el límite global de logs de Docker.${NC}"
+      return 0
+      ;;
+  esac
+
+  echo "Límite global de logs de Docker configurado en ${DOCKER_DAEMON_JSON} (10 MB x 3)."
+  if ! command -v systemctl >/dev/null 2>&1 || ! systemctl is-active --quiet docker 2>/dev/null; then
+    return 0
+  fi
+  local running
+  running="$(docker ps -q 2>/dev/null | wc -l | tr -d ' ')"
+  if [ "${running:-0}" -gt 0 ] && [ "${SIDECLARA_NONINTERACTIVE:-0}" != "1" ] \
+    && ! yes_no "Hay ${running} contenedor(es) en ejecución. ¿Reiniciar Docker ahora para aplicar el límite?"; then
+    echo "El límite se aplicará en el próximo reinicio de Docker."
+    return 0
+  fi
+  if ! systemctl restart docker; then
+    echo -e "${YELLOW}Docker no reinició con la nueva configuración; se restaura la anterior.${NC}"
+    if [ -f "${DOCKER_DAEMON_JSON}.bak-sideclara" ]; then
+      cp "${DOCKER_DAEMON_JSON}.bak-sideclara" "$DOCKER_DAEMON_JSON"
+    else
+      rm -f "$DOCKER_DAEMON_JSON"
+    fi
+    systemctl restart docker || true
+  fi
+  return 0
+}
+
 install_docker_if_needed() {
   if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
     echo -e "${GREEN}Docker y Compose ya están instalados.${NC}"
+    configure_docker_log_rotation
     return 0
   fi
   if ! command -v apt-get >/dev/null 2>&1; then
@@ -505,6 +614,7 @@ install_docker_if_needed() {
   apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
   systemctl enable --now docker
   echo -e "${GREEN}Docker instalado.${NC}"
+  configure_docker_log_rotation
 }
 
 check_prereqs() {
@@ -1459,9 +1569,9 @@ do_uninstall() {
     fi
     echo "Deteniendo contenedores..."
     if [ "$remove_volumes" -eq 1 ]; then
-      (cd "$INSTALL_ROOT" && docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" down -v) || true
+      compose down -v || true
     else
-      (cd "$INSTALL_ROOT" && docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" down) || true
+      compose down || true
     fi
   fi
 
