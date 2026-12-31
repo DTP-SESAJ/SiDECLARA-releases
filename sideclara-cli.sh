@@ -123,6 +123,15 @@ ask() {
   fi
 }
 
+read_secret() {
+  # usage: value="$(read_secret prompt)" (no echo while typing)
+  local prompt="$1"
+  local reply=""
+  IFS= read_tty -r -s -p "$prompt: " reply || true
+  echo >&2
+  printf '%s\n' "$reply"
+}
+
 yes_no() {
   local prompt="$1"
   local reply=""
@@ -235,6 +244,8 @@ env_set() {
   else
     echo "${key}=${value}" >>"$ENV_FILE"
   fi
+  # It holds the database and Django secrets
+  chmod 600 "$ENV_FILE"
 }
 
 timer_calendar() {
@@ -960,6 +971,8 @@ apply_install_from_tmpdir() {
 
   if [ "$ok" -eq 1 ]; then
     echo -e "${GREEN}Instalación completada.${NC}"
+    rotate_example_db_passwords
+    ensure_admin_password 1
     sync_updater_ui "$ver"
     install_sideclara_timers || echo -e "${YELLOW}No se pudieron configurar los timers de systemd.${NC}"
   else
@@ -1270,6 +1283,11 @@ do_update() {
     sleep 2
   done
   install_sideclara_timers || echo -e "${YELLOW}No se pudieron configurar los timers de systemd.${NC}"
+  # phpMyAdmin no longer starts with the stack; remove one an older release
+  # started (a stopped container with restart: always comes back on reboot)
+  compose --profile phpmyadmin rm -sf phpmyadmin >/dev/null 2>&1 || true
+  rotate_example_db_passwords
+  ensure_admin_password 0
 }
 
 prune_old_backups() {
@@ -1417,6 +1435,7 @@ do_restore() {
     echo "Iniciando la aplicación (aplica migraciones pendientes)..."
     docker start declaraciones_django >/dev/null 2>&1 || true
     echo -e "${GREEN}Restauración completada.${NC}"
+    ensure_admin_password 0
   else
     local detail
     detail="$(cat "$err")"
@@ -1450,8 +1469,9 @@ do_change_port() {
   pma_before="$(env_get PHPMYADMIN_PORT "")"
   ensure_phpmyadmin_port
   # Move phpMyAdmin off the port first so nginx can bind it
-  if [ "$(env_get PHPMYADMIN_PORT "")" != "$pma_before" ]; then
-    compose up -d phpmyadmin
+  if [ "$(env_get PHPMYADMIN_PORT "")" != "$pma_before" ] \
+    && docker ps --format '{{.Names}}' | grep -qx declaraciones_phpmyadmin; then
+    compose --profile phpmyadmin up -d phpmyadmin
   fi
   compose up -d nginx
   echo -e "${GREEN}Puerto actualizado a ${new}.${NC}"
@@ -1482,33 +1502,92 @@ do_show_error() {
   echo "Ruta: $file"
 }
 
+show_db_root_credentials() {
+  echo "  Servidor: db"
+  echo "  Usuario:  $(env_get MYSQL_ROOT_USER root)"
+  echo "  Contraseña: $(env_get MYSQL_ROOT_PASSWORD)"
+}
+
+change_db_root_password() {
+  local mode pw pw2
+  mode="$(ask "Contraseña nueva de root: [g]enerar o [e]scribir" "g")"
+  case "$mode" in
+    e|E)
+      echo "Mínimo 12 caracteres: letras, números y . _ @ % + = : , -"
+      pw="$(read_secret "Contraseña nueva")"
+      pw2="$(read_secret "Repita la contraseña")"
+      if [ "$pw" != "$pw2" ]; then
+        echo "Las contraseñas no coinciden."
+        return 1
+      fi
+      if ! valid_db_password "$pw"; then
+        echo "La contraseña no cumple las reglas."
+        return 1
+      fi
+      ;;
+    *)
+      if ! pw="$(random_secret)"; then
+        echo -e "${RED}No se pudo generar una contraseña aleatoria (falta openssl).${NC}"
+        return 1
+      fi
+      ;;
+  esac
+  if ! change_db_password MYSQL_ROOT_PASSWORD "$(env_get MYSQL_ROOT_USER root)" "$pw"; then
+    echo -e "${RED}No se cambió la contraseña; la anterior sigue funcionando.${NC}"
+    return 1
+  fi
+  echo "Recreando los contenedores con la contraseña nueva..."
+  if ! compose_up; then
+    write_error_report "Recrear contenedores tras cambiar contraseña falló" "ejecute: sudo sideclara start"
+    echo -e "${RED}La contraseña cambió, pero los contenedores no se recrearon. Ejecute: sudo sideclara start${NC}"
+    return 1
+  fi
+  echo -e "${GREEN}Contraseña de root cambiada.${NC}"
+  show_db_root_credentials
+}
+
 do_phpmyadmin() {
   echo -e "${BOLD}=== phpMyAdmin (opcional) ===${NC}"
   if [ ! -f "$COMPOSE_FILE" ]; then
     echo "Primero debe instalar SideClara."
     return 1
   fi
-  local pma_port
+  local pma_port ip running opt
   pma_port="$(env_get PHPMYADMIN_PORT 8080)"
-  if docker ps --format '{{.Names}}' | grep -qx declaraciones_phpmyadmin; then
-    echo "phpMyAdmin ya está en ejecución en el puerto $pma_port"
-    if yes_no "¿Desea detenerlo?"; then
-      compose stop phpmyadmin || true
-      echo "Detenido."
-    fi
-    return 0
+  ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  running=0
+  docker ps --format '{{.Names}}' | grep -qx declaraciones_phpmyadmin && running=1
+  if [ "$running" = 1 ]; then
+    echo "phpMyAdmin está en ejecución: http://${ip:-127.0.0.1}:${pma_port}/"
+    echo "1) Detener"
+  else
+    echo "phpMyAdmin está detenido (no arranca solo con el sistema)."
+    echo "1) Iniciar"
   fi
-  if port_in_use "$pma_port"; then
-    pma_port="$(ask "Puerto para phpMyAdmin (el $pma_port está ocupado)" "8081")"
-    env_set PHPMYADMIN_PORT "$pma_port"
-  fi
-  if yes_no "¿Activar phpMyAdmin en el puerto ${pma_port}?"; then
-    compose up -d phpmyadmin
-    local ip
-    ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
-    echo -e "${GREEN}phpMyAdmin:${NC} http://${ip:-127.0.0.1}:${pma_port}/"
-    echo "Host del servidor en phpMyAdmin: db"
-  fi
+  echo "2) Ver usuario y contraseña de la base de datos"
+  echo "3) Cambiar la contraseña de root"
+  echo "0) Volver"
+  opt="$(ask "Elija" "")"
+  case "$opt" in
+    1)
+      if [ "$running" = 1 ]; then
+        compose --profile phpmyadmin rm -sf phpmyadmin || true
+        echo "Detenido."
+        return 0
+      fi
+      if port_in_use "$pma_port"; then
+        pma_port="$(ask "Puerto para phpMyAdmin (el $pma_port está ocupado)" "8081")"
+        env_set PHPMYADMIN_PORT "$pma_port"
+      fi
+      compose --profile phpmyadmin up -d phpmyadmin
+      echo -e "${GREEN}phpMyAdmin:${NC} http://${ip:-127.0.0.1}:${pma_port}/"
+      show_db_root_credentials
+      echo "Deténgalo con esta misma opción cuando termine."
+      ;;
+    2) show_db_root_credentials ;;
+    3) change_db_root_password ;;
+    *) return 0 ;;
+  esac
 }
 
 do_start() {
@@ -1670,6 +1749,216 @@ do_clean_temp() {
   fi
 }
 
+DB_CONTAINER="${SIDECLARA_DB_CONTAINER:-declaraciones_db}"
+
+random_secret() {
+  local secret
+  secret="$(openssl rand -hex 16 2>/dev/null || od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  # Never hand back an empty or short secret (it would become the password)
+  [ "${#secret}" -ge 32 ] || return 1
+  printf '%s\n' "$secret"
+}
+
+# usage: db_login_ok user password
+# Passwords go through the environment (-e NAME without a value), never argv,
+# so they don't show in the host's process list
+db_login_ok() {
+  MYSQL_PWD="$2" docker exec -e MYSQL_PWD "$DB_CONTAINER" mysql -u"$1" -e 'SELECT 1' >/dev/null 2>&1
+}
+
+# Waits until root can log in with the password in .env (DB container starting)
+wait_for_db_root() {
+  local i
+  for i in $(seq 1 60); do
+    if db_login_ok "$(env_get MYSQL_ROOT_USER root)" "$(env_get MYSQL_ROOT_PASSWORD)"; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+# Passwords typed by a person: they go into SQL and .env unquoted, so only
+# characters that need no escaping in either
+valid_db_password() {
+  [[ "$1" =~ ^[A-Za-z0-9._@%+=:,-]{12,}$ ]]
+}
+
+# usage: change_db_password ENV_VAR db_user new_password
+# Changes the password in MariaDB (as root, with the password in .env), checks
+# the new one logs in, and only then writes it to .env. On any failure the
+# old password keeps working and .env is untouched.
+change_db_password() {
+  local var="$1" user="$2" new_pw="$3"
+  local root_user root_pw err
+  if [ "${#new_pw}" -lt 12 ]; then
+    echo -e "${RED}Contraseña nueva vacía o demasiado corta; no se cambió nada.${NC}"
+    return 1
+  fi
+  root_user="$(env_get MYSQL_ROOT_USER root)"
+  root_pw="$(env_get MYSQL_ROOT_PASSWORD)"
+  if ! db_login_ok "$root_user" "$root_pw"; then
+    echo -e "${RED}No se pudo entrar a la base como ${root_user} con la contraseña de .env.${NC}"
+    return 1
+  fi
+  err="$(mktemp)"
+  if ! printf "ALTER USER IF EXISTS '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER IF EXISTS '%s'@'localhost' IDENTIFIED BY '%s'; FLUSH PRIVILEGES;\n" \
+      "$user" "$new_pw" "$user" "$new_pw" \
+      | MYSQL_PWD="$root_pw" docker exec -i -e MYSQL_PWD "$DB_CONTAINER" mysql -u"$root_user" 2>"$err"; then
+    write_error_report "Cambio de contraseña de la BD falló" "usuario=$user\n$(cat "$err")"
+    rm -f "$err"
+    return 1
+  fi
+  rm -f "$err"
+  if ! db_login_ok "$user" "$new_pw"; then
+    # MariaDB took the new password but it doesn't log in: put the old one
+    # (still in .env) back, so the database and .env agree again
+    local old_pw admin_pw restored="no se pudo restaurar la anterior; revise la BD"
+    old_pw="$(env_get "$var")"
+    for admin_pw in "$root_pw" "$new_pw"; do
+      if printf "ALTER USER IF EXISTS '%s'@'%%' IDENTIFIED BY '%s'; ALTER USER IF EXISTS '%s'@'localhost' IDENTIFIED BY '%s'; FLUSH PRIVILEGES;\n" \
+          "$user" "$old_pw" "$user" "$old_pw" \
+          | MYSQL_PWD="$admin_pw" docker exec -i -e MYSQL_PWD "$DB_CONTAINER" mysql -u"$root_user" >/dev/null 2>&1 \
+        && db_login_ok "$user" "$old_pw"; then
+        restored="se restauró la anterior"
+        break
+      fi
+    done
+    write_error_report "Cambio de contraseña de la BD falló" "usuario=$user: la contraseña nueva no entra; $restored"
+    return 1
+  fi
+  env_set "$var" "$new_pw"
+}
+
+# Installs used to keep the database passwords of .env.example, the same on
+# every server. Replace them with random ones (new installs and updates).
+rotate_example_db_passwords() {
+  local example="$INSTALL_ROOT/.env.example"
+  [ -f "$example" ] || return 0
+  local example_root example_app changed=0 failed=0
+  example_root="$(grep -E '^MYSQL_ROOT_PASSWORD=' "$example" | tail -n1 | cut -d= -f2- | tr -d '\r' || true)"
+  example_app="$(grep -E '^MYSQL_PASSWORD=' "$example" | tail -n1 | cut -d= -f2- | tr -d '\r' || true)"
+  local root_is_example=0 app_is_example=0
+  [ -n "$example_root" ] && [ "$(env_get MYSQL_ROOT_PASSWORD)" = "$example_root" ] && root_is_example=1
+  [ -n "$example_app" ] && [ "$(env_get MYSQL_PASSWORD)" = "$example_app" ] && app_is_example=1
+  [ "$root_is_example" = 1 ] || [ "$app_is_example" = 1 ] || return 0
+
+  echo "Reemplazando las contraseñas predeterminadas de la base de datos..."
+  if ! wait_for_db_root; then
+    echo -e "${YELLOW}La base de datos no respondió; las contraseñas se cambiarán en la próxima actualización.${NC}"
+    return 0
+  fi
+  if [ "$root_is_example" = 1 ]; then
+    if change_db_password MYSQL_ROOT_PASSWORD "$(env_get MYSQL_ROOT_USER root)" "$(random_secret)"; then
+      changed=1
+    else
+      failed=1
+    fi
+  fi
+  if [ "$app_is_example" = 1 ]; then
+    if change_db_password MYSQL_PASSWORD "$(env_get MYSQL_USER)" "$(random_secret)"; then
+      changed=1
+    else
+      failed=1
+    fi
+  fi
+  if [ "$changed" = 1 ] && ! compose_up; then
+    # The running containers still have the old password
+    write_error_report "Recrear contenedores tras cambiar contraseñas falló" "ejecute: sudo sideclara start"
+    echo -e "${RED}Las contraseñas cambiaron, pero los contenedores no se recrearon. Ejecute: sudo sideclara start${NC}"
+    return 0
+  fi
+  if [ "$failed" = 1 ]; then
+    echo -e "${YELLOW}No se pudo cambiar alguna contraseña de la base de datos; se reintentará en la próxima actualización.${NC}"
+  elif [ "$changed" = 1 ]; then
+    echo -e "${GREEN}Contraseñas de la base de datos cambiadas.${NC} Véalas en Herramientas → phpMyAdmin."
+  fi
+  return 0
+}
+
+do_admin_password() {
+  echo -e "${BOLD}=== Contraseña del administrador ===${NC}"
+  require_installed || return 1
+  if ! docker ps --format '{{.Names}}' | grep -qx declaraciones_django; then
+    echo -e "${RED}El contenedor de la aplicación no está en ejecución.${NC}"
+    echo "Use Servicios → Iniciar y vuelva a intentar."
+    return 1
+  fi
+  local user pw pw2
+  user="$(ask "Usuario administrador" "admin")"
+  while true; do
+    pw="$(read_secret "Contraseña nueva")"
+    pw2="$(read_secret "Repita la contraseña")"
+    if [ -z "$pw" ]; then
+      echo "La contraseña no puede quedar vacía."
+    elif [ "$pw" != "$pw2" ]; then
+      echo "Las contraseñas no coinciden."
+    elif printf '%s\n' "$pw" | docker exec -i declaraciones_django python manage.py set_admin_password --username "$user"; then
+      echo -e "${GREEN}Listo: entre al sistema como «${user}» con la contraseña nueva.${NC}"
+      return 0
+    fi
+    yes_no "¿Intentar de nuevo?" || return 1
+  done
+}
+
+# Creates the "Estadísticas" API connection (own user + OAuth app) when the
+# installation has none, and shows its credentials once.
+ensure_stats_connection() {
+  if [ "${SIDECLARA_NONINTERACTIVE:-0}" = "1" ]; then
+    # Unattended runs go to logs: don't print credentials there
+    echo "Para crear la conexión «Estadísticas» de la API: sudo sideclara stats-connection"
+    return 0
+  fi
+  docker exec declaraciones_django python manage.py create_api_connection --if-missing \
+    || echo -e "${YELLOW}No se pudo crear la conexión «Estadísticas»; créela con: sudo sideclara stats-connection${NC}"
+  return 0
+}
+
+do_stats_connection() {
+  echo -e "${BOLD}=== Conexión «Estadísticas» de la API ===${NC}"
+  require_installed || return 1
+  docker exec declaraciones_django python manage.py create_api_connection --if-missing
+}
+
+# Asks for the administrator password when no active superuser has one: a new
+# install, or the shared default accounts were disabled after an update or a
+# restore. With offer=1 it also offers to reset an existing password.
+ensure_admin_password() {
+  local offer="${1:-0}"
+  local status=1
+  local i
+  for i in $(seq 1 60); do
+    if docker exec declaraciones_django python manage.py set_admin_password --check >/dev/null 2>&1; then
+      status=0
+    else
+      status=$?
+    fi
+    if [ "$status" -eq 0 ] || [ "$status" -eq 3 ]; then
+      break
+    fi
+    sleep 2
+  done
+
+  if [ "$status" -eq 3 ]; then
+    echo -e "${YELLOW}No hay un administrador con contraseña (las cuentas predeterminadas compartidas están desactivadas).${NC}"
+    if [ "${SIDECLARA_NONINTERACTIVE:-0}" = "1" ]; then
+      echo "Asigne una con: sudo sideclara admin-password"
+      return 0
+    fi
+    do_admin_password || echo "Puede asignarla después con: sudo sideclara admin-password"
+  elif [ "$status" -eq 0 ]; then
+    if [ "$offer" = "1" ] && [ "${SIDECLARA_NONINTERACTIVE:-0}" != "1" ] \
+      && yes_no "¿Desea restablecer la contraseña del administrador?"; then
+      do_admin_password || true
+    fi
+  else
+    echo -e "${YELLOW}No se pudo comprobar el administrador. Si no puede entrar, use: sudo sideclara admin-password${NC}"
+    return 0
+  fi
+  ensure_stats_connection
+  return 0
+}
+
 do_load_catalogs() {
   echo -e "${BOLD}=== Cargar catálogos iniciales ===${NC}"
   require_installed || return 1
@@ -1681,7 +1970,6 @@ do_load_catalogs() {
 
   echo "Esto ejecuta loaddata de catálogos (estados, municipios, tipos, FAQ, etc.)."
   echo -e "${YELLOW}Si ya hay datos, pueden aparecer errores de clave duplicada en algunos fixtures.${NC}"
-  echo "También carga dumpAuthUser (usuarios de ejemplo del fixture)."
   echo
   if [ "${SIDECLARA_NONINTERACTIVE:-0}" != "1" ] && ! yes_no "¿Cargar catálogos ahora?"; then
     echo "Cancelado."
@@ -1787,6 +2075,7 @@ menu_herramientas() {
     echo "3) Activar / gestionar phpMyAdmin"
     echo "4) Limpiar archivos temporales / caché"
     echo "5) Configurar verificaciones y backups automáticos"
+    echo "6) Contraseña del administrador"
     echo "0) Volver"
     local opt
     opt="$(ask "Elija" "")"
@@ -1796,6 +2085,7 @@ menu_herramientas() {
       3) do_phpmyadmin; pause ;;
       4) do_clean_temp; pause ;;
       5) do_configure_schedules; pause ;;
+      6) do_admin_password; pause ;;
       0|"") return 0 ;;
       *) echo "Opción no válida." ;;
     esac
@@ -1879,6 +2169,8 @@ main() {
     backup) do_backup; exit $? ;;
     configure-schedules) do_configure_schedules; exit $? ;;
     load-catalogs|catalogs) do_load_catalogs; exit $? ;;
+    admin-password) do_admin_password; exit $? ;;
+    stats-connection) do_stats_connection; exit $? ;;
     uninstall) do_uninstall; exit $? ;;
     clean|clean-temp) do_clean_temp; exit $? ;;
     *) main_menu ;;
